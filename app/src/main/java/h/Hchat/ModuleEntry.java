@@ -269,24 +269,25 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                                            XC_MethodHook.MethodHookParam param,
                                            String stage) {
         try {
-            Context context = (Context) param.args[0];
-            if (!TermsGate.INSTANCE.isAccepted(context)) return;
-            if (!DisableHotUpdateFeature.isEnabled(context)) return;
+            final Context attachContext = (Context) param.args[0];
+            final Object application = param.thisObject;
+            if (!TermsGate.INSTANCE.isAccepted(attachContext)) return;
+            if (!DisableHotUpdateFeature.isEnabled(attachContext)) return;
             if ("before".equals(stage)) {
-                DisableHotUpdateFeature.installEarly(context, lpparam.classLoader);
+                DisableHotUpdateFeature.installEarly(attachContext, lpparam.classLoader);
                 return;
             }
             new Thread(() -> {
                 DexInstallScheduler.runDexKitTask(() -> {
                     try {
-                        ClassLoader hostClassLoader = resolveTinkerClassLoader(param.thisObject);
+                        ClassLoader hostClassLoader = resolveTinkerClassLoader(application);
                         if (hostClassLoader == null) {
-                            hostClassLoader = resolveHostClassLoader(context, lpparam);
+                            hostClassLoader = resolveHostClassLoader(attachContext, lpparam);
                         }
                         NativeLibraryLoader nativeLibraryLoader = new NativeLibraryLoader();
-                        nativeLibraryLoader.loadDexKit(context, ModuleEntry.this.getClass().getClassLoader());
+                        nativeLibraryLoader.loadDexKit(attachContext, ModuleEntry.this.getClass().getClassLoader());
                         DexKitBridge dexKit = createDexKitBridge(hostClassLoader, lpparam.appInfo.sourceDir);
-                        DisableHotUpdateFeature.install(context, hostClassLoader, dexKit);
+                        DisableHotUpdateFeature.install(attachContext, hostClassLoader, dexKit);
                     } catch (Throwable e) {
                         HLog.e(TAG + " 热更新后置安装失败: " + e.getMessage(), e);
                     }

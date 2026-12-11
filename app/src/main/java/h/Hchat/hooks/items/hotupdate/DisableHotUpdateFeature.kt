@@ -48,8 +48,12 @@ class DisableHotUpdateFeature : BaseFeature() {
             ", response.fileMd5 = "
         )
 
-        private val earlyInstalledLoaders = HashSet<String>()
-        private val lateInstalledLoaders = HashSet<String>()
+        private val earlyFlagsInstalledLoaders = HashSet<String>()
+        private val earlyLoaderInstalledLoaders = HashSet<String>()
+        private val lateConsumerInstalledLoaders = HashSet<String>()
+        private val lateUpgradeInstalledLoaders = HashSet<String>()
+        private val lateManualInstalledLoaders = HashSet<String>()
+        private val lateLegacyInstalledLoaders = HashSet<String>()
 
         @JvmStatic
         fun isEnabled(context: Context?): Boolean {
@@ -68,14 +72,26 @@ class DisableHotUpdateFeature : BaseFeature() {
             installEarly(context, classLoader)
             val key = loaderKey(classLoader)
             synchronized(this) {
-                if (lateInstalledLoaders.contains(key)) return
-                val cache = DexMethodCache.prefs(context, CACHE_PREFS)
-                val runtimeKey = DexMethodCache.runtimeKey(context, classLoader)
-                hookSyncResponseConsumer(classLoader, dexKit, cache, runtimeKey)
-                hookUpgradeResponse(classLoader, dexKit, cache, runtimeKey)
-                hookManualUpdater(classLoader, dexKit, cache, runtimeKey)
-                hookLegacyPatchService(classLoader)
-                lateInstalledLoaders.add(key)
+                if (!lateConsumerInstalledLoaders.contains(key)) {
+                    if (hookSyncResponseConsumer(classLoader, dexKit, cache, runtimeKey)) {
+                        lateConsumerInstalledLoaders.add(key)
+                    }
+                }
+                if (!lateUpgradeInstalledLoaders.contains(key)) {
+                    if (hookUpgradeResponse(classLoader, dexKit, cache, runtimeKey)) {
+                        lateUpgradeInstalledLoaders.add(key)
+                    }
+                }
+                if (!lateManualInstalledLoaders.contains(key)) {
+                    if (hookManualUpdater(classLoader, dexKit, cache, runtimeKey)) {
+                        lateManualInstalledLoaders.add(key)
+                    }
+                }
+                if (!lateLegacyInstalledLoaders.contains(key)) {
+                    if (hookLegacyPatchService(classLoader)) {
+                        lateLegacyInstalledLoaders.add(key)
+                    }
+                }
             }
         }
 
@@ -85,11 +101,11 @@ class DisableHotUpdateFeature : BaseFeature() {
             if (!isEnabled(context)) return
             val key = loaderKey(classLoader)
             synchronized(this) {
-                if (earlyInstalledLoaders.contains(key)) return
-                val installedFlags = hookTinkerFlags(classLoader)
-                val installedLoader = hookTinkerLoader(classLoader)
-                if (installedFlags || installedLoader) {
-                    earlyInstalledLoaders.add(key)
+                if (!earlyFlagsInstalledLoaders.contains(key) && hookTinkerFlags(classLoader)) {
+                    earlyFlagsInstalledLoaders.add(key)
+                }
+                if (!earlyLoaderInstalledLoaders.contains(key) && hookTinkerLoader(classLoader)) {
+                    earlyLoaderInstalledLoaders.add(key)
                 }
             }
         }
@@ -161,21 +177,21 @@ class DisableHotUpdateFeature : BaseFeature() {
             dexKit: DexKitBridge,
             cache: android.content.SharedPreferences,
             runtimeKey: String
-        ) {
+        ): Boolean {
             val method = findManualUpdaterMethod(classLoader, dexKit, cache, runtimeKey)
             if (method == null) {
                 HLog.e("$TAG 未找到热更新补丁应用入口")
-                return
+                return false
             }
-            runCatching {
+            return runCatching {
                 HookRegistry.get().hook(method, object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         param.result = blockedReturnValue(method)
                     }
-                })
+                }) != null
             }.onFailure {
                 HLog.e("$TAG Hook 补丁应用入口失败: ${it.message}", it)
-            }
+            }.getOrDefault(false)
         }
 
         private fun hookSyncResponseConsumer(
@@ -183,12 +199,12 @@ class DisableHotUpdateFeature : BaseFeature() {
             dexKit: DexKitBridge,
             cache: android.content.SharedPreferences,
             runtimeKey: String
-        ) {
-            runCatching {
+        ): Boolean {
+            return runCatching {
                 val responseClass = runCatching { classLoader.loadClass(TINKER_SYNC_RESPONSE) }.getOrNull()
                 if (responseClass == null) {
                     HLog.e("$TAG 未找到 TinkerSyncResponse 类")
-                    return
+                    return@runCatching false
                 }
                 var count = 0
                 // push 进程使用不同的 ClassLoader，但同一微信版本仍可复用主进程已经确认的描述符。
@@ -219,15 +235,15 @@ class DisableHotUpdateFeature : BaseFeature() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
                             param.result = blockedReturnValue(method)
                         }
-                    })
-                    count++
+                    })?.let { count++ }
                 }
                 if (count == 0) {
                     HLog.e("$TAG 未找到热更新下发响应消费入口")
                 }
+                count > 0
             }.onFailure {
                 HLog.e("$TAG Hook 热更新下发响应消费失败: ${it.message}", it)
-            }
+            }.getOrDefault(false)
         }
 
         private fun hookUpgradeResponse(
@@ -235,8 +251,8 @@ class DisableHotUpdateFeature : BaseFeature() {
             dexKit: DexKitBridge,
             cache: android.content.SharedPreferences,
             runtimeKey: String
-        ) {
-            runCatching {
+        ): Boolean {
+            return runCatching {
                 val cached = DexMethodCache.loadListCrossProcess(cache, runtimeKey, classLoader, "upgrade_response")
                 val methods = cached.ifEmpty {
                     dexKit.findMethod(
@@ -254,16 +270,19 @@ class DisableHotUpdateFeature : BaseFeature() {
                     if (methods.isNotEmpty()) DexMethodCache.saveList(cache, runtimeKey, "upgrade_response", methods)
                     else DexMethodCache.clear(cache, runtimeKey, "upgrade_response")
                 }
+                var installed = 0
                 methods.forEach { method ->
                     HookRegistry.get().hook(method, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
                             param.result = blockedReturnValue(method)
                         }
-                    })
+                    })?.let { installed++ }
                 }
+                if (installed == 0) HLog.e("$TAG 未找到热更新响应处理入口")
+                installed > 0
             }.onFailure {
                 HLog.e("$TAG Hook 热更新响应处理失败: ${it.message}", it)
-            }
+            }.getOrDefault(false)
         }
 
         private fun findManualUpdaterMethod(
@@ -290,12 +309,16 @@ class DisableHotUpdateFeature : BaseFeature() {
                         })
                     }
                 ).firstNotNullOfOrNull { data ->
-                    runCatching { data.getMethodInstance(classLoader) }.getOrNull()
+                    runCatching { data.getMethodInstance(classLoader) }
+                        .onFailure { HLog.e("$TAG 解析补丁应用候选失败", it) }
+                        .getOrNull()
                         ?.takeIf { method -> isManualUpdaterMethod(method) }
                 }
                 if (method != null) DexMethodCache.save(cache, runtimeKey, "manual_updater", method)
                 else DexMethodCache.clear(cache, runtimeKey, "manual_updater")
                 method
+            }.onFailure {
+                HLog.e("$TAG 扫描热更新补丁应用入口失败", it)
             }.getOrNull()
         }
 
@@ -315,25 +338,26 @@ class DisableHotUpdateFeature : BaseFeature() {
                 method.returnType == Void.TYPE
         }
 
-        private fun hookLegacyPatchService(classLoader: ClassLoader) {
-            runCatching {
+        private fun hookLegacyPatchService(classLoader: ClassLoader): Boolean {
+            return runCatching {
                 val clazz = classLoader.loadClass(LEGACY_PATCH_SERVICE)
                 val methods = clazz.declaredMethods.filter { method ->
                     method.parameterTypes.size == 1 &&
                         method.parameterTypes[0].name == PATCH_RESULT &&
                         method.returnType == Void.TYPE
                 }
+                var installed = 0
                 methods.forEach { method ->
                     HookRegistry.get().hook(method, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
                             param.result = blockedReturnValue(method)
                         }
-                    })
+                    })?.let { installed++ }
                 }
+                installed > 0
             }.onFailure {
-                if (it is ClassNotFoundException) return@onFailure
-                HLog.e("$TAG Hook LegacyTinkerCore 失败: ${it.message}", it)
-            }
+                if (it !is ClassNotFoundException) HLog.e("$TAG Hook LegacyTinkerCore 失败: ${it.message}", it)
+            }.getOrDefault(false)
         }
 
         private fun blockedReturnValue(method: Method): Any? {
